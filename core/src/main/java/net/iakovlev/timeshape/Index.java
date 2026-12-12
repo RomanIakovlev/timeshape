@@ -6,6 +6,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
+import java.nio.Buffer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -127,15 +130,55 @@ final class Index implements Serializable {
         return sameZoneSegments;
     }
 
+    private static final int SHAPE_TYPE_POLYGON = 5;
+    private static final int SHAPE_HEADER_BYTES = 44;
+    private static final int SHAPE_BBOX_OFFSET = 4;
+    private static final int SHAPE_COUNTS_OFFSET = 36;
+
+    /**
+     * Builds the polygon via the ESRI shape importer instead of startPath/lineTo. The importer
+     * allocates the coordinate buffers at exactly the needed size, whereas lineTo grows them by
+     * 25% at a time and never trims, wasting ~30% of the index memory.
+     */
     private static Polygon buildPoly(Geojson.Polygon from) {
-        Polygon poly = new Polygon();
-        from.getCoordinatesList().stream()
-                .map(Geojson.LineString::getCoordinatesList)
-                .forEachOrdered(lp -> {
-                    poly.startPath(lp.get(0).getLon(), lp.get(0).getLat());
-                    lp.subList(1, lp.size()).forEach(p -> poly.lineTo(p.getLon(), p.getLat()));
-                });
-        return poly;
+        List<Geojson.LineString> rings = from.getCoordinatesList();
+        int numParts = rings.size();
+        int numPoints = 0;
+        for (Geojson.LineString ring : rings) {
+            numPoints += ring.getCoordinatesCount();
+        }
+        // ESRI shape Polygon record, little-endian:
+        // int type | double xmin, ymin, xmax, ymax | int numParts | int numPoints | int[numParts] | (x, y) * numPoints
+        ByteBuffer shape = ByteBuffer.allocate(SHAPE_HEADER_BYTES + 4 * numParts + 16 * numPoints)
+                .order(ByteOrder.LITTLE_ENDIAN);
+        shape.putInt(SHAPE_TYPE_POLYGON);
+        ((Buffer) shape).position(SHAPE_COUNTS_OFFSET); // cast keeps Java 8 linkage when built on JDK 9+
+        shape.putInt(numParts).putInt(numPoints);
+        int partStart = 0;
+        for (Geojson.LineString ring : rings) {
+            shape.putInt(partStart);
+            partStart += ring.getCoordinatesCount();
+        }
+        double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY;
+        double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
+        for (Geojson.LineString ring : rings) {
+            for (Geojson.Position p : ring.getCoordinatesList()) {
+                double x = p.getLon();
+                double y = p.getLat();
+                shape.putDouble(x).putDouble(y);
+                minX = Math.min(minX, x);
+                minY = Math.min(minY, y);
+                maxX = Math.max(maxX, x);
+                maxY = Math.max(maxY, y);
+            }
+        }
+        shape.putDouble(SHAPE_BBOX_OFFSET, minX)
+                .putDouble(SHAPE_BBOX_OFFSET + 8, minY)
+                .putDouble(SHAPE_BBOX_OFFSET + 16, maxX)
+                .putDouble(SHAPE_BBOX_OFFSET + 24, maxY);
+        ((Buffer) shape).rewind();
+        return (Polygon) OperatorImportFromESRIShape.local()
+                .execute(ShapeImportFlags.ShapeImportDefaults, Geometry.Type.Polygon, shape);
     }
 
     static Index build(Stream<Geojson.Feature> features, int size, Envelope boundaries) {
