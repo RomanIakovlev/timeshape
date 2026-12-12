@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
+import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.ZoneId;
@@ -151,7 +152,7 @@ final class Index implements Serializable {
         ByteBuffer shape = ByteBuffer.allocate(SHAPE_HEADER_BYTES + 4 * numParts + 16 * numPoints)
                 .order(ByteOrder.LITTLE_ENDIAN);
         shape.putInt(SHAPE_TYPE_POLYGON);
-        shape.position(SHAPE_COUNTS_OFFSET);
+        ((Buffer) shape).position(SHAPE_COUNTS_OFFSET); // cast keeps Java 8 linkage when built on JDK 9+
         shape.putInt(numParts).putInt(numPoints);
         int partStart = 0;
         for (Geojson.LineString ring : rings) {
@@ -175,7 +176,7 @@ final class Index implements Serializable {
                 .putDouble(SHAPE_BBOX_OFFSET + 8, minY)
                 .putDouble(SHAPE_BBOX_OFFSET + 16, maxX)
                 .putDouble(SHAPE_BBOX_OFFSET + 24, maxY);
-        shape.rewind();
+        ((Buffer) shape).rewind();
         return (Polygon) OperatorImportFromESRIShape.local()
                 .execute(ShapeImportFlags.ShapeImportDefaults, Geometry.Type.Polygon, shape);
     }
